@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 concurrency:
   group: oci-a1
@@ -68,8 +69,10 @@ jobs:
                 --assign-public-ip false \
                 --display-name hermes \
                 --ssh-authorized-keys-file "$HOME/authorized_keys" 2>&1); then
-              echo "$OUT"
-              echo "LAUNCHED"
+              ID=$(echo "$OUT" | jq -r '.data.id' 2>/dev/null || echo unknown)
+              echo "LAUNCHED $ID"
+              gh issue create --title "A1 instance created" \
+                --body "OCI launched the Always Free A1 instance. OCID: $ID" || true
               exit 0
             fi
             echo "$OUT" | tail -3
