@@ -1,0 +1,74 @@
+name: oci-a1-retry
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oci-a1
+  cancel-in-progress: false
+
+jobs:
+  launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Install OCI CLI
+        run: pip install --quiet oci-cli
+
+      - name: Configure
+        env:
+          OCI_CREDS: ${{ secrets.OCI_CREDS }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.oci"
+          echo "$OCI_CREDS" | jq -r '.key' > "$HOME/.oci/key.pem"
+          chmod 600 "$HOME/.oci/key.pem"
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s/.oci/key.pem\n' \
+            "$(echo "$OCI_CREDS" | jq -r .user)" \
+            "$(echo "$OCI_CREDS" | jq -r .fingerprint)" \
+            "$(echo "$OCI_CREDS" | jq -r .tenancy)" \
+            "$(echo "$OCI_CREDS" | jq -r .region)" "$HOME" > "$HOME/.oci/config"
+
+      - name: Retry launch
+        env:
+          OCI_CREDS: ${{ secrets.OCI_CREDS }}
+        run: |
+          set -uo pipefail
+          T=$(echo "$OCI_CREDS" | jq -r .tenancy)
+          SUB=$(echo "$OCI_CREDS" | jq -r .subnet)
+          echo "$OCI_CREDS" | jq -r .ssh > "$HOME/authorized_keys"
+          AD=$(oci iam availability-domain list --compartment-id "$T" --query 'data[0].name' --raw-output)
+          AVAIL=$(oci limits resource-availability get --compartment-id "$T" --service-name compute --limit-name standard-a1-core-count --availability-domain "$AD" --query 'data.available' --raw-output)
+          echo "A1 cores available: $AVAIL"
+          if [ "$AVAIL" = "0" ]; then echo "quota exhausted, stopping"; exit 1; fi
+          IMG=$(oci compute image list -c "$T" --operating-system "Canonical Ubuntu" --shape VM.Standard.A1.Flex --all --output json | jq -r '.data[] | select(."display-name"|test("24.04-Minimal-aarch64")) | .id' | head -1)
+          echo "image: $IMG"
+          EXIST=$(oci compute instance list -c "$T" --all --output json | jq -r '.data[] | select(."display-name"=="hermes") | .id' | head -1)
+          if [ -n "$EXIST" ]; then echo "already exists: $EXIST"; exit 0; fi
+          for i in 1 2 3; do
+            echo "attempt $i"
+            if OUT=$(oci compute instance launch \
+                --compartment-id "$T" \
+                --availability-domain "$AD" \
+                --shape VM.Standard.A1.Flex \
+                --shape-config '{"ocpus":1,"memoryInGBs":6}' \
+                --image-id "$IMG" \
+                --subnet-id "$SUB" \
+                --assign-public-ip false \
+                --display-name hermes \
+                --ssh-authorized-keys-file "$HOME/authorized_keys" 2>&1); then
+              echo "$OUT"
+              echo "LAUNCHED"
+              exit 0
+            fi
+            echo "$OUT" | tail -3
+            if echo "$OUT" | grep -qi 'TooManyRequests\|429'; then sleep 300; continue; fi
+            if ! echo "$OUT" | grep -qi "Out of host capacity"; then exit 1; fi
+            sleep 45
+          done
+          echo "no capacity this run"
